@@ -60,6 +60,14 @@ courses, pas des engagements.
 
 ## Récemment fait
 
+- ~~Le message "Opération supprimée - Annuler" ne disparaissait jamais~~ -
+  **corrigé (2026-12-03)**. Flutter garde à l'écran un message qui porte un
+  bouton d'action (`SnackBar.persist` vaut alors `true` par défaut) tant
+  qu'on ne l'a pas fermé, quelle que soit sa durée. Il reste maintenant
+  30 secondes puis disparaît (`showUndoSnackBar`,
+  `lib/widgets/undo_snack_bar.dart`) ; une deuxième suppression remplace le
+  message tout de suite au lieu d'attendre derrière le premier.
+
 - ~~La synchro WebDAV du téléphone pouvait écraser la bonne base du
   serveur~~ - **corrigé (2026-12-01)**, après une vraie perte de données
   (deux fois dans la journée ; base restaurée depuis une copie). Une base de

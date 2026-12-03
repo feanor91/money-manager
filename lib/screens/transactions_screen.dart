@@ -27,6 +27,7 @@ import '../widgets/record_occurrence_dialog.dart';
 import '../widgets/responsive_body.dart';
 import '../widgets/searchable_select_field.dart';
 import '../widgets/transaction_entry_flow.dart';
+import '../widgets/undo_snack_bar.dart';
 
 /// True on every platform except web - i.e. desktop (Windows/Linux/macOS)
 /// *and* Android. Simplifies to `!kIsWeb` rather than enumerating
@@ -2560,24 +2561,20 @@ class _TransactionEditorSheetState extends State<TransactionEditorSheet> {
                         widget.repo.deleteTransaction(tx.id);
                         final dbProvider = context.read<DatabaseProvider>();
                         dbProvider.touch();
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: const Text('Opération supprimée.'),
-                            action: SnackBarAction(
-                              label: 'Annuler',
-                              onPressed: () {
-                                widget.repo.restoreTransaction(
-                                  tx,
-                                  billId: billId,
-                                  occurrenceIndex: occurrence?.index,
-                                  occurrenceTotal: occurrence?.total,
-                                  wasReconciledBeforePause:
-                                      wasReconciledBeforePause,
-                                );
-                                dbProvider.touch();
-                              },
-                            ),
-                          ),
+                        showUndoSnackBar(
+                          ScaffoldMessenger.of(context),
+                          message: 'Opération supprimée.',
+                          onUndo: () {
+                            widget.repo.restoreTransaction(
+                              tx,
+                              billId: billId,
+                              occurrenceIndex: occurrence?.index,
+                              occurrenceTotal: occurrence?.total,
+                              wasReconciledBeforePause:
+                                  wasReconciledBeforePause,
+                            );
+                            dbProvider.touch();
+                          },
                         );
                         Navigator.of(context).pop();
                       },
