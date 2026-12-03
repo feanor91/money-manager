@@ -3,6 +3,10 @@
 Toutes les modifications notables de ce projet sont consignées ici.
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/).
 
+## [1.0.126] - 2026-12-03
+
+- fix(grand-livre): le message d'annulation d'une suppression disparaît au bout de 30 secondes
+
 ## [1.0.125] - 2026-12-03
 
 - ci: fige Flutter à la version 3.44.8 pour que la publication ne soit plus bloquée
