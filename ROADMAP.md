@@ -51,6 +51,31 @@ courses, pas des engagements.
 
 ## Récemment fait
 
+- ~~La synchro WebDAV du téléphone pouvait écraser la bonne base du
+  serveur~~ - **corrigé (2026-12-01)**, après une vraie perte de données
+  (deux fois dans la journée ; base restaurée depuis une copie). Une base de
+  téléphone arrêtée depuis six semaines (mot de passe refusé après
+  l'activation de la double authentification, sans aucun avertissement) avait
+  reçu à l'ouverture les opérations récurrentes en retard, comptait donc
+  comme "modifiée", et le conflit était départagé par la date des fichiers :
+  Nextcloud garde la date de dernière modification du PC, plus ancienne, et
+  le téléphone gagnait. Désormais :
+  - aucune date ne départage plus rien ; en cas de conflit l'appli demande,
+    en montrant pour chaque version le nombre d'opérations, la dernière
+    saisie à la main et ce qui manque à l'autre ("Plus tard" ne change rien) ;
+  - aucune opération récurrente n'est enregistrée tant que la copie du
+    téléphone n'est pas confirmée à jour ; un bandeau signale une synchro en
+    échec ;
+  - un envoi ne peut écraser que la version que le téléphone connaît
+    (`If-Match`) ; un fichier absent du serveur n'est (re)créé qu'après un
+    "oui" ; un dossier fraîchement choisi n'est jamais envoyé d'office ;
+  - une version reçue n'est considérée comme telle qu'une fois réellement
+    enregistrée sur le téléphone (et lisible), et la version remplacée est
+    toujours mise de côté dans "backup".
+
+  Couvert par `test/webdav_database_provider_test.dart`, qui rejoue le
+  scénario. **Ne pas réintroduire de résolution automatique des conflits.**
+
 - ~~Impossible de sélectionner un tiers/une catégorie dans la liste quand
   un seul choix reste affiché~~ - **corrigé avec réserve (2026-08-24)**.
   Signalé d'abord sur le champ Tiers ("un seul tiers dans la liste, pas
@@ -264,7 +289,9 @@ courses, pas des engagements.
   code n'est redemandé que si l'appli est restée en arrière-plan au moins
   3 minutes, et le délai repart de zéro à chaque retour au premier plan.
 - ~~Conflit WebDAV résolu automatiquement par horodatage~~ - **fait
-  (2026-08-08)**. Un conflit détecté à l'ouverture/synchro automatique
+  (2026-08-08), puis supprimé (2026-12-01) : a causé une perte de données,
+  voir "Récemment fait"**. Un conflit détecté à l'ouverture/synchro
+  automatique
   (les deux côtés ont changé depuis la dernière synchro) demandait
   systématiquement un choix manuel, même quand un seul appareil avait
   réellement été utilisé - pénible en usage quotidien réel côté téléphone.

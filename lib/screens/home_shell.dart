@@ -43,6 +43,11 @@ class _HomeShellState extends State<HomeShell> {
   // a placeholder.
   String? _version;
 
+  /// Overdue recurring operations not handled yet - on Android with WebDAV
+  /// sync, they wait until this phone's copy is confirmed up to date (see
+  /// DatabaseProvider.canRecordRecurring).
+  bool _catchUpPending = true;
+
   List<Widget> get _screens => [
         const DashboardScreen(),
         const TransactionsScreen(),
@@ -89,7 +94,6 @@ class _HomeShellState extends State<HomeShell> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _runRecurringCatchUp());
     // Update check moved to app.dart's _PinGateState (2026-08-07, user
     // request) - starts as soon as the database-picker/PIN screen shows
     // instead of waiting all the way until here (post-unlock).
@@ -99,6 +103,9 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   Future<void> _runRecurringCatchUp() async {
+    if (!mounted || !_catchUpPending) return;
+    if (!context.read<DatabaseProvider>().canRecordRecurring) return;
+    _catchUpPending = false;
     final dbProvider = context.read<DatabaseProvider>();
     final repo = dbProvider.repository;
     if (repo == null) return;
@@ -130,11 +137,22 @@ class _HomeShellState extends State<HomeShell> {
       );
       if (mounted) dbProvider.touch();
     }
+
+    // Send what was just recorded right away rather than only when the app is
+    // left, so another device doesn't record the same operations meanwhile
+    // (a no-op off Android or without WebDAV sync).
+    if (addedCount > 0 || notify.isNotEmpty) await dbProvider.syncNow();
   }
 
   @override
   Widget build(BuildContext context) {
     final dbProvider = context.watch<DatabaseProvider>();
+    if (_catchUpPending && dbProvider.canRecordRecurring) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _runRecurringCatchUp());
+    }
+    final syncFailed = dbProvider.webDavConfigured &&
+        dbProvider.syncStatus == SyncStatus.error &&
+        !dbProvider.syncErrorDismissed;
     return Scaffold(
       // A Stack overlay, not a Column - the banner floating on top of the
       // current screen rather than pushing it down. It used to sit above
@@ -159,6 +177,7 @@ class _HomeShellState extends State<HomeShell> {
           // states) - a Column of whichever are currently active, not an
           // assumption that only one can ever show.
           if (dbProvider.saveError != null ||
+              syncFailed ||
               dbProvider.syncStatus == SyncStatus.conflictPending ||
               dbProvider.syncStatus == SyncStatus.remoteMissing ||
               dbProvider.syncMessage != null)
@@ -174,6 +193,8 @@ class _HomeShellState extends State<HomeShell> {
                   if (dbProvider.syncStatus == SyncStatus.conflictPending ||
                       dbProvider.syncStatus == SyncStatus.remoteMissing)
                     _SyncConflictBanner(status: dbProvider.syncStatus),
+                  if (syncFailed)
+                    _SyncErrorBanner(error: dbProvider.syncError),
                   if (dbProvider.syncMessage != null)
                     _SyncMessageBanner(message: dbProvider.syncMessage!),
                 ],
@@ -399,14 +420,69 @@ class _SaveErrorBanner extends StatelessWidget {
   }
 }
 
-/// Shown whenever Android WebDAV sync needs a decision from the user - a
-/// genuine conflict, or the remote file having gone missing. Tinted
-/// tertiary rather than error: unlike a failed save, this is an expected,
-/// resolvable state (see DatabaseProvider's WebDAV sync section), not a
-/// failure - a transient network/server error alone doesn't get a
-/// persistent banner here (only visible via the dashboard's sync icon and
-/// the settings card), since it may well resolve itself on the next
-/// automatic retry at the next launch.
+/// Shown when Android WebDAV sync failed (network, refused password...):
+/// the open copy may then be out of date. Silent until 2026-12-01, when a
+/// refused password left a six-week-old copy in use without anything saying
+/// so. Closing it hides it until the next failed attempt.
+class _SyncErrorBanner extends StatelessWidget {
+  final String? error;
+
+  const _SyncErrorBanner({required this.error});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final onColor = theme.colorScheme.onErrorContainer;
+    return Material(
+      color: theme.colorScheme.errorContainer,
+      child: SafeArea(
+        bottom: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 4, 4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.cloud_off_outlined, color: onColor),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      'Synchronisation impossible : cette base n\'est peut-être '
+                      'pas à jour. Aucune opération récurrente ne sera ajoutée '
+                      'automatiquement en attendant.'
+                      '${error == null ? '' : '\n$error'}',
+                      style: TextStyle(color: onColor),
+                    ),
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.close, color: onColor),
+                    tooltip: 'Fermer',
+                    onPressed: () =>
+                        context.read<DatabaseProvider>().dismissSyncError(),
+                  ),
+                ],
+              ),
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(
+                  onPressed: () => handleWebDavSyncTap(context),
+                  child: const Text('Réessayer'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Shown whenever Android WebDAV sync needs a decision from the user - two
+/// differing versions, or no file on the server. Tinted tertiary rather than
+/// error: unlike a failed save or sync, this is an expected, resolvable state
+/// (see DatabaseProvider's WebDAV sync section).
 class _SyncConflictBanner extends StatelessWidget {
   final SyncStatus status;
 
@@ -416,9 +492,9 @@ class _SyncConflictBanner extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final message = status == SyncStatus.conflictPending
-        ? 'La base a été modifiée à la fois sur ce téléphone et sur le serveur - '
-            'une décision est nécessaire.'
-        : 'Le fichier n\'est plus trouvé sur le serveur WebDAV.';
+        ? 'Ce téléphone et le serveur ont deux versions différentes de la base : '
+            'à vous de choisir. Rien n\'est envoyé en attendant.'
+        : 'Le fichier n\'est pas trouvé sur le serveur WebDAV.';
     return Material(
       color: theme.colorScheme.tertiaryContainer,
       child: SafeArea(

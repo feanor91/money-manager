@@ -25,15 +25,15 @@ void main() {
       expect(action, SyncAction.conflict);
     });
 
-    test('no marker at all, remote does not exist either - first push, not '
-        'a conflict', () {
+    test('no marker at all and no remote file either - still asks before '
+        'creating one (the path may simply be mistyped)', () {
       final action = decideSyncAction(
         localContentHash: 'local-hash',
         lastSyncedContentHash: null,
         remoteIdentity: null,
         lastSyncedRemoteIdentity: null,
       );
-      expect(action, SyncAction.pushLocal);
+      expect(action, SyncAction.remoteMissing);
     });
 
     test('neither side changed since the last sync - nothing to do', () {

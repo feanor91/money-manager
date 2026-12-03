@@ -84,8 +84,9 @@ flutter build windows --release
   - **IA cloud** (endpoint compatible OpenAI, ex. OpenRouter) - clé API
     fournie par l'utilisateur dans les Paramètres.
 - **Synchronisation WebDAV (Android)** : synchro automatique et
-  bidirectionnelle avec un serveur Nextcloud, détection de conflit réelle
-  (pas une simple comparaison d'horodatage), notification locale à
+  bidirectionnelle avec un serveur Nextcloud tant qu'un seul côté a changé ;
+  sinon l'appli demande quelle version garder (jamais départagé par une
+  date), et l'autre est mise de côté dans "backup". Notification locale à
   l'envoi en arrière-plan.
 - **Mise à jour automatique** (desktop + Android) : vérifie les releases
   GitHub au démarrage, télécharge et installe (silencieusement sur

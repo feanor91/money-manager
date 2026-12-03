@@ -76,6 +76,13 @@ class WebDavServerException extends WebDavException {
   WebDavServerException(super.message);
 }
 
+/// The server refused an upload (HTTP 412) because the remote file is no
+/// longer what the caller said it was replacing - another device wrote it in
+/// the meantime.
+class WebDavPreconditionFailedException extends WebDavException {
+  WebDavPreconditionFailedException(super.message);
+}
+
 /// Result of [WebDavClient.testConnection] - a 404 still counts as a
 /// successful *connection* (auth + reachability both confirmed), it just
 /// means the file doesn't exist yet at that path.
@@ -115,7 +122,7 @@ class WebDavClient {
     if (resp.statusCode == 404) return null;
     _checkStatus(resp, okCodes: {200});
     return WebDavFileInfo(
-      etag: resp.headers['etag'],
+      etag: _normalizedEtag(resp.headers['etag']),
       lastModifiedRaw: resp.headers['last-modified'],
       contentLength: int.tryParse(resp.headers['content-length'] ?? ''),
     );
@@ -128,15 +135,48 @@ class WebDavClient {
     return resp.bodyBytes;
   }
 
-  /// Nextcloud returns 201 for a brand new file, 204 for an overwrite -
-  /// both count as success.
-  Future<void> uploadBytes(List<int> bytes) async {
+  /// Never a blind overwrite: [expectedRemote] is the version of the remote
+  /// file the caller looked at before deciding to upload, null meaning
+  /// "there was no file". The server itself then refuses the upload
+  /// ([WebDavPreconditionFailedException]) if that is no longer true, so
+  /// another device's write between that look and this PUT can't be silently
+  /// lost. (A server sending no ETag at all gets no such check.)
+  ///
+  /// Nextcloud returns 201 for a brand new file, 204 for an overwrite - both
+  /// count as success. Returns the new version's ETag if the server sends it.
+  Future<String?> uploadBytes(List<int> bytes,
+      {required WebDavFileInfo? expectedRemote}) async {
+    final expectedEtag = expectedRemote?.etag;
     final resp = await _run(() => _http
         .put(config.fileUri,
-            headers: {..._authHeader, 'Content-Type': 'application/octet-stream'},
+            headers: {
+              ..._authHeader,
+              'Content-Type': 'application/octet-stream',
+              if (expectedRemote == null) 'If-None-Match': '*',
+              if (expectedEtag != null) 'If-Match': expectedEtag,
+            },
             body: bytes)
         .timeout(_longTimeout));
+    if (resp.statusCode == 412) {
+      throw WebDavPreconditionFailedException(
+          'Le fichier du serveur a changé entre-temps : rien n\'a été envoyé.');
+    }
     _checkStatus(resp, okCodes: {200, 201, 204});
+    return _normalizedEtag(resp.headers['oc-etag'] ?? resp.headers['etag']);
+  }
+
+  /// One spelling per version: a web server compressing a response may
+  /// rewrite the ETag (Apache appends "-gzip", nginx marks it weak with
+  /// "W/"), and a header may carry it unquoted, while Nextcloud itself only
+  /// knows the plain quoted one - which is what If-Match has to send, and
+  /// what makes two sightings of the same version compare equal.
+  static String? _normalizedEtag(String? etag) {
+    if (etag == null) return null;
+    final bare = etag
+        .replaceFirst(RegExp(r'^W/'), '')
+        .replaceAll('"', '')
+        .replaceFirst(RegExp(r'-gzip$'), '');
+    return '"$bare"';
   }
 
   /// For the settings card's "Tester la connexion" button - runs against

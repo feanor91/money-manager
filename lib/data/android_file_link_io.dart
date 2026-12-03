@@ -86,15 +86,9 @@ class _AndroidFileLinkImpl implements AndroidFileLink {
   Future<void> writeBytes(List<int> bytes) => _write(fileName, bytes);
 
   @override
-  Future<DateTime?> lastModified() async {
-    final file = await _safUtil.child(directoryUri, [fileName]);
-    if (file == null) return null;
-    return DateTime.fromMillisecondsSinceEpoch(file.lastModified);
-  }
-
-  @override
-  Future<void> writeBackup(
+  Future<bool> writeBackup(
       List<int> bytes, String backupFileName, int retentionWeeks) async {
+    var written = false;
     try {
       final backupDir = await _safUtil.mkdirp(directoryUri, ['backup']);
       await _safStream.writeFileBytes(
@@ -104,6 +98,7 @@ class _AndroidFileLinkImpl implements AndroidFileLink {
         Uint8List.fromList(bytes),
         overwrite: true,
       );
+      written = true;
       final entries = await _safUtil.list(backupDir.uri);
       final files = entries.where((e) => !e.isDir).toList();
       final toDelete = backupFileNamesToDelete(
@@ -119,8 +114,10 @@ class _AndroidFileLinkImpl implements AndroidFileLink {
         }
       }
     } catch (_) {
-      // Best-effort, same as WebFileLink.writeBackup.
+      // Best-effort, same as WebFileLink.writeBackup - the result says
+      // whether the snapshot itself got written (pruning may still fail).
     }
+    return written;
   }
 
   @override

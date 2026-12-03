@@ -115,7 +115,8 @@ void main() {
           _config(),
           httpClient: MockClient((request) async => http.Response('', code)),
         );
-        await client.uploadBytes([1, 2, 3]); // must not throw
+        // must not throw
+        await client.uploadBytes([1, 2, 3], expectedRemote: null);
       });
     }
 
@@ -128,9 +129,71 @@ void main() {
           return http.Response('', 201);
         }),
       );
-      await client.uploadBytes([9, 8, 7]);
+      await client.uploadBytes([9, 8, 7], expectedRemote: null);
       expect(sentBody, [9, 8, 7]);
     });
+
+    test('replacing a known version sends If-Match with its ETag', () async {
+      Map<String, String>? headers;
+      final client = WebDavClient(
+        _config(),
+        httpClient: MockClient((request) async {
+          headers = request.headers;
+          return http.Response('', 204);
+        }),
+      );
+      await client.uploadBytes([1],
+          expectedRemote: const WebDavFileInfo(etag: '"abc"'));
+      expect(headers!['If-Match'], '"abc"');
+      expect(headers!.containsKey('If-None-Match'), isFalse);
+    });
+
+    test('creating a file sends If-None-Match: * so it never lands on an '
+        'existing one', () async {
+      Map<String, String>? headers;
+      final client = WebDavClient(
+        _config(),
+        httpClient: MockClient((request) async {
+          headers = request.headers;
+          return http.Response('', 201);
+        }),
+      );
+      await client.uploadBytes([1], expectedRemote: null);
+      expect(headers!['If-None-Match'], '*');
+      expect(headers!.containsKey('If-Match'), isFalse);
+    });
+
+    test('412 throws WebDavPreconditionFailedException', () async {
+      final client = WebDavClient(
+        _config(),
+        httpClient: MockClient((request) async => http.Response('', 412)),
+      );
+      expect(
+          client.uploadBytes([1],
+              expectedRemote: const WebDavFileInfo(etag: '"abc"')),
+          throwsA(isA<WebDavPreconditionFailedException>()));
+    });
+
+    test('returns the new version\'s ETag', () async {
+      final client = WebDavClient(
+        _config(),
+        httpClient: MockClient((request) async =>
+            http.Response('', 204, headers: {'oc-etag': '"new"'})),
+      );
+      expect(await client.uploadBytes([1], expectedRemote: null), '"new"');
+    });
+  });
+
+  test('an ETag rewritten by a compressing web server is read back plain',
+      () async {
+    for (final raw in ['"abc-gzip"', 'W/"abc"', 'W/"abc-gzip"', 'abc']) {
+      final client = WebDavClient(
+        _config(),
+        httpClient: MockClient((request) async =>
+            http.Response('', 200, headers: {'etag': raw})),
+      );
+      expect((await client.headFileInfo())!.etag, '"abc"', reason: raw);
+    }
   });
 
   group('WebDavClient.downloadBytes', () {

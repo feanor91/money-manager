@@ -34,27 +34,20 @@ abstract class AndroidFileLink {
   /// folder (matches WebFileLink.readBytes).
   Future<List<int>> readBytes();
 
-  /// The main database file's own last-modified timestamp, straight from
-  /// the SAF document metadata (not this device's read/write activity) -
-  /// null if the file can't be found. Used to auto-resolve a WebDAV sync
-  /// conflict by "most recently modified wins" (see
-  /// WebDavSyncService.reconcile) instead of always demanding a manual
-  /// choice - 2026-08-08 user request, explicitly accepting that this
-  /// assumes both devices' clocks roughly agree.
-  Future<DateTime?> lastModified();
-
   /// Overwrites the main database file's contents (matches
   /// WebFileLink.writeBytes).
   Future<void> writeBytes(List<int> bytes);
 
   /// Writes a dated snapshot into a `backup` subfolder, same principle as
-  /// WebFileLink.writeBackup - best-effort, never throws. Also prunes
-  /// anything in that folder older than [retentionWeeks] rolling weeks
-  /// (see db_backup.dart's `backupFileNamesToDelete`) - unlike the web
-  /// version, SAF genuinely supports listing a folder's real contents
-  /// (see `_safUtil.list`), so this always reflects what's actually there,
-  /// not a locally-tracked guess.
-  Future<void> writeBackup(
+  /// WebFileLink.writeBackup - never throws, returns false if the snapshot
+  /// couldn't be written (a sync conflict is then left unresolved rather than
+  /// discarding a version with no copy of it). Also prunes anything in that
+  /// folder older than [retentionWeeks] rolling weeks (see db_backup.dart's
+  /// `backupFileNamesToDelete`) - unlike the web version, SAF genuinely
+  /// supports listing a folder's real contents (see `_safUtil.list`), so
+  /// this always reflects what's actually there, not a locally-tracked
+  /// guess.
+  Future<bool> writeBackup(
       List<int> bytes, String backupFileName, int retentionWeeks);
 
   /// Reads a file directly inside the same folder as the main database -

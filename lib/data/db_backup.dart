@@ -24,7 +24,10 @@ abstract class DbBackup {
 /// `MyMoney_2026-07-25_14-32-05.mmb` - the copy's own name carries the
 /// moment it was taken, per the user's explicit request to version backups
 /// by date and time rather than just overwriting a single "latest" copy.
-String backupFileName(String sourceLabel) {
+/// [tag] says why a particular copy was set aside
+/// (`MyMoney_avant-synchro_2026-07-25_14-32-05.mmb`) and keeps it from
+/// colliding with an ordinary snapshot taken within the same second.
+String backupFileName(String sourceLabel, {String? tag}) {
   final segments = sourceLabel.replaceAll('\\', '/').split('/');
   final rawName = segments.isEmpty ? sourceLabel : segments.last;
   final baseName =
@@ -33,7 +36,8 @@ String backupFileName(String sourceLabel) {
   String pad(int n) => n.toString().padLeft(2, '0');
   final stamp =
       '${now.year}-${pad(now.month)}-${pad(now.day)}_${pad(now.hour)}-${pad(now.minute)}-${pad(now.second)}';
-  return '${baseName}_$stamp.mmb';
+  final prefix = tag == null ? baseName : '${baseName}_$tag';
+  return '${prefix}_$stamp.mmb';
 }
 
 /// The moment a backup was taken, parsed back out of its own filename per

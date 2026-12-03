@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 
+import '../services/webdav/database_comparison.dart';
 import '../services/webdav/webdav_sync_service.dart';
 import '../state/database_provider.dart';
 
@@ -9,8 +11,8 @@ import '../state/database_provider.dart';
 /// from either surface and the handling must stay identical: a plain sync
 /// when idle/after a previous error, fetching what's needed then opening
 /// the conflict dialog when one was detected, or a lighter confirm when the
-/// remote file has gone missing. Never auto-resolves a conflict/
-/// remoteMissing - both always require this explicit tap.
+/// remote file is missing. Never auto-resolves a conflict/remoteMissing -
+/// both always require an explicit choice.
 Future<void> handleWebDavSyncTap(BuildContext context) async {
   final dbProvider = context.read<DatabaseProvider>();
   switch (dbProvider.syncStatus) {
@@ -32,6 +34,9 @@ Future<void> handleWebDavSyncTap(BuildContext context) async {
         builder: (_) => const Center(child: CircularProgressIndicator()),
       );
       final info = await dbProvider.prepareConflictResolution();
+      final comparison = info == null
+          ? null
+          : await compareDatabases(info.localBytes, info.remoteBytes);
       if (!context.mounted) return;
       Navigator.of(context, rootNavigator: true).pop();
       if (info == null) {
@@ -57,7 +62,8 @@ Future<void> handleWebDavSyncTap(BuildContext context) async {
         );
         return;
       }
-      final choice = await showWebDavConflictDialog(context, info: info);
+      final choice = await showWebDavConflictDialog(context,
+          info: info, comparison: comparison);
       if (choice == null || !context.mounted) return;
       await dbProvider.resolveConflict(choice);
       if (!context.mounted) return;
@@ -76,8 +82,9 @@ Future<void> handleWebDavSyncTap(BuildContext context) async {
         builder: (context) => AlertDialog(
           title: const Text('Fichier introuvable sur le serveur'),
           content: const Text(
-            'Le fichier distant a disparu (supprimé ou déplacé) depuis la dernière '
-            'synchronisation. Le renvoyer depuis ce téléphone ?',
+            'Le fichier n\'est pas sur le serveur : il a pu être supprimé ou '
+            'déplacé, ou le chemin saisi dans les paramètres est inexact. '
+            'L\'envoyer depuis ce téléphone ?',
           ),
           actions: [
             TextButton(
@@ -86,7 +93,7 @@ Future<void> handleWebDavSyncTap(BuildContext context) async {
             ),
             FilledButton(
               onPressed: () => Navigator.of(context).pop(true),
-              child: const Text('Renvoyer'),
+              child: const Text('Envoyer'),
             ),
           ],
         ),
@@ -96,46 +103,46 @@ Future<void> handleWebDavSyncTap(BuildContext context) async {
   }
 }
 
-/// Shown when WebDAV sync detects the .mmb changed on both sides since the
-/// last successful sync (see DatabaseProvider.prepareConflictResolution) -
-/// never guesses, always asks. `barrierDismissible: false`: dismissing via
-/// outside-tap/back would leave the conflict silently unresolved rather
-/// than genuinely cancelled, and there's no safe default to fall back to.
+/// Shown when the phone's copy and the server's differ and only the user can
+/// say which one is right (see DatabaseProvider.prepareConflictResolution) -
+/// never guesses. `barrierDismissible: false`: a stray outside tap shouldn't
+/// close it; "Plus tard" does, changing nothing.
 Future<ConflictChoice?> showWebDavConflictDialog(
   BuildContext context, {
   required SyncConflictInfo info,
+  required DatabaseComparison? comparison,
 }) {
   return showDialog<ConflictChoice>(
     context: context,
     barrierDismissible: false,
     builder: (context) => AlertDialog(
+      scrollable: true,
       title: const Text('Conflit de synchronisation'),
       content: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const Text(
-            'La base a été modifiée à la fois sur ce téléphone et sur le '
-            'serveur depuis la dernière synchronisation. Laquelle voulez-vous '
-            'garder ?',
+            'Ce téléphone et le serveur ont deux versions différentes de la '
+            'base. Laquelle voulez-vous garder ?',
           ),
           const SizedBox(height: 16),
-          _VersionSummary(label: 'Ce téléphone', sizeBytes: info.localBytes.length),
-          const SizedBox(height: 8),
-          _VersionSummary(
-            label: 'Serveur',
-            sizeBytes: info.remoteBytes.length,
-            lastModifiedRaw: info.remoteInfo?.lastModifiedRaw,
-          ),
+          _VersionSummary(label: 'Ce téléphone', contents: comparison?.local),
+          const SizedBox(height: 12),
+          _VersionSummary(label: 'Serveur', contents: comparison?.remote),
           const SizedBox(height: 12),
           Text(
             'La version que vous ne choisirez pas sera d\'abord sauvegardée '
-            'dans le dossier "backup", au cas où.',
+            'dans le dossier "backup" du téléphone.',
             style: Theme.of(context).textTheme.bodySmall,
           ),
         ],
       ),
       actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Plus tard'),
+        ),
         FilledButton(
           onPressed: () => Navigator.of(context).pop(ConflictChoice.keepLocal),
           child: const Text('Garder ce téléphone'),
@@ -151,18 +158,31 @@ Future<ConflictChoice?> showWebDavConflictDialog(
 
 class _VersionSummary extends StatelessWidget {
   final String label;
-  final int sizeBytes;
-  final String? lastModifiedRaw;
+  final VersionContents? contents;
 
-  const _VersionSummary({
-    required this.label,
-    required this.sizeBytes,
-    this.lastModifiedRaw,
-  });
+  const _VersionSummary({required this.label, required this.contents});
+
+  List<String> get _lines {
+    final c = contents;
+    if (c == null) return const ['Contenu illisible'];
+    final count = NumberFormat.decimalPattern('fr_FR').format(c.operationCount);
+    final lastEntry = c.lastManualEntry;
+    return [
+      '$count opérations',
+      lastEntry == null
+          ? 'Aucune opération saisie à la main'
+          : 'Dernière opération saisie à la main : '
+              '${DateFormat('dd/MM/yyyy').format(lastEntry)}',
+      switch (c.onlyHere) {
+        0 => 'Aucune qui manque à l\'autre version',
+        1 => 'Dont 1 absente de l\'autre version',
+        final n => 'Dont $n absentes de l\'autre version',
+      },
+    ];
+  }
 
   @override
   Widget build(BuildContext context) {
-    final sizeKb = (sizeBytes / 1024).toStringAsFixed(0);
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -173,10 +193,8 @@ class _VersionSummary extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(label, style: Theme.of(context).textTheme.labelLarge),
-              Text(
-                '$sizeKb Ko${lastModifiedRaw != null ? ' - $lastModifiedRaw' : ''}',
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
+              for (final line in _lines)
+                Text(line, style: Theme.of(context).textTheme.bodySmall),
             ],
           ),
         ),

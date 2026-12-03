@@ -12,7 +12,8 @@ import '../data/mmex_database.dart';
 import '../data/mmex_repository.dart';
 import '../data/web_file_link.dart';
 import '../services/webdav/webdav_client.dart' show WebDavTestResult;
-import '../services/webdav/webdav_sync_decision.dart' show SyncAction;
+import '../services/webdav/webdav_sync_decision.dart'
+    show SyncAction, contentHashOf;
 import '../services/webdav/webdav_sync_service.dart';
 import '../services/webdav/webdav_sync_store.dart';
 import '../theme/app_theme.dart';
@@ -96,6 +97,14 @@ enum DbStatus {
 /// now" - [DatabaseProvider.webDavConfigured] tells those apart if the UI
 /// needs to.
 enum SyncStatus { idle, syncing, conflictPending, remoteMissing, error }
+
+/// A sync step refused for a reason to show the user as is.
+class _SyncAbort implements Exception {
+  final String message;
+  const _SyncAbort(this.message);
+  @override
+  String toString() => message;
+}
 
 /// Holds the currently opened MMEX database + repository, and lets the user
 /// pick a different .mmb file location at any time from Settings.
@@ -419,19 +428,7 @@ class DatabaseProvider extends ChangeNotifier {
       // opened anything - the user only needs to pick the folder again.
       final link = await AndroidFileLink.tryRestore();
       if (link == null) return;
-      status = DbStatus.loading;
-      notifyListeners();
-      try {
-        final bytes = await link.readBytes();
-        final reconciled = await _reconcileWebDavBeforeOpen(
-            link: link, localBytes: bytes, allowAutoPush: true);
-        final db = await MmexDatabase.openFromBytes(reconciled, label: link.name);
-        await _finishOpeningAndroid(db, link);
-      } catch (e) {
-        status = DbStatus.error;
-        errorMessage = _androidReadErrorMessage(e);
-      }
-      notifyListeners();
+      await _openAndroidLink(link, freshlyPicked: false);
       return;
     }
     final prefs = await AppPreferences.getInstance();
@@ -540,25 +537,7 @@ class DatabaseProvider extends ChangeNotifier {
         return;
       }
       if (link == null) return; // user cancelled the folder picker
-      status = DbStatus.loading;
-      notifyListeners();
-      try {
-        final bytes = await link.readBytes();
-        // allowAutoPush: false - unlike restoreLastDatabase()'s
-        // continuously-used file, a freshly-picked folder here could be an
-        // unrelated file (an old backup, a wrong folder) with no real
-        // relationship to the stored sync marker, so a would-be "push"
-        // verdict is downgraded to a conflict instead of ever guessed - see
-        // _reconcileWebDavBeforeOpen's own doc comment.
-        final reconciled = await _reconcileWebDavBeforeOpen(
-            link: link, localBytes: bytes, allowAutoPush: false);
-        final db = await MmexDatabase.openFromBytes(reconciled, label: link.name);
-        await _finishOpeningAndroid(db, link);
-      } catch (e) {
-        status = DbStatus.error;
-        errorMessage = _androidReadErrorMessage(e);
-      }
-      notifyListeners();
+      await _openAndroidLink(link, freshlyPicked: true);
       return;
     }
 
@@ -674,8 +653,22 @@ class DatabaseProvider extends ChangeNotifier {
     }
   }
 
+  /// The database a sync has just replaced with the server's version - see
+  /// [_replaceLocalDatabase].
+  MmexDatabase? _supersededDb;
+
   Future<void> _writeBackAndroid(AndroidFileLink link, MmexDatabase db) async {
     try {
+      if (identical(db, _supersededDb)) {
+        // An edit saved just as a sync was replacing this database: the file
+        // now holds the server's version and has to stay that way. The edit
+        // is kept aside rather than dropped.
+        await link.writeBackup(
+            db.exportBytes(),
+            backupFileName(link.name, tag: 'saisie-pendant-synchro'),
+            backupRetentionWeeks);
+        return;
+      }
       await link.writeBytes(db.exportBytes());
       if (saveError != null) {
         saveError = null;
@@ -834,7 +827,7 @@ class DatabaseProvider extends ChangeNotifier {
       if (link == null) return;
       unawaited(link
           .writeBackup(bytes, backupFileName(db.label), backupRetentionWeeks)
-          .catchError((_) {}));
+          .catchError((_) => false));
     } else {
       unawaited(DbBackup.save(
               label: db.label,
@@ -882,6 +875,49 @@ class DatabaseProvider extends ChangeNotifier {
     _backupNow(db);
     status = DbStatus.ready;
   }
+
+  /// Android: reconciles [link]'s file with the server (if WebDAV sync is
+  /// on) and opens it. [freshlyPicked] is true for a folder the user has just
+  /// chosen: what was last synced says nothing about that file, so the sync
+  /// history is forgotten - it then matches the server silently only if
+  /// identical, and otherwise waits for the user's choice.
+  Future<void> _openAndroidLink(AndroidFileLink link,
+      {required bool freshlyPicked}) async {
+    status = DbStatus.loading;
+    notifyListeners();
+    try {
+      // Held for the whole opening: a sync starting meanwhile (app resumed
+      // from the folder picker) must not run against the database being
+      // replaced.
+      await _exclusiveSync(() async {
+        final localBytes = await link.readBytes();
+        if (freshlyPicked) {
+          await (await _ensureWebDavSync())?.store.clearMarker();
+        }
+        final bytes = await _reconcileWebDavBeforeOpen(
+            link: link, localBytes: localBytes);
+        final db = await MmexDatabase.openFromBytes(bytes, label: link.name);
+        await _finishOpeningAndroid(db, link);
+        if (!identical(bytes, localBytes)) {
+          // The server's version replaced this phone's copy: keep that one
+          // too (only now, once the retention setting has been loaded).
+          await link.writeBackup(
+              localBytes,
+              backupFileName(link.name, tag: 'avant-synchro'),
+              backupRetentionWeeks);
+        }
+      });
+    } catch (e) {
+      status = DbStatus.error;
+      errorMessage = _androidReadErrorMessage(e);
+    }
+    notifyListeners();
+  }
+
+  @visibleForTesting
+  Future<void> openAndroidLinkForTesting(AndroidFileLink link,
+          {bool freshlyPicked = false}) =>
+      _openAndroidLink(link, freshlyPicked: freshlyPicked);
 
   /// Android: finishes opening [db] through [link] - companion settings
   /// come from a file in the same Storage Access Framework folder [link]
@@ -989,6 +1025,56 @@ class DatabaseProvider extends ChangeNotifier {
   String? syncError;
   SyncConflictInfo? _pendingConflict;
 
+  /// Test-only: stands in for the real device store and HTTP client.
+  @visibleForTesting
+  set webDavSyncForTesting(WebDavSyncService service) => _webDavSync = service;
+
+  /// Whether this phone's copy was confirmed to match the server at the last
+  /// attempt.
+  bool _localCopyInSync = false;
+
+  /// False while WebDAV sync is on but this phone's copy isn't confirmed up
+  /// to date (server unreachable, password refused, conflict waiting...).
+  /// Recurring operations have to wait then: recording them into a stale copy
+  /// is what made such a copy count as "modified" and end up over the
+  /// server's (2026-12-01).
+  bool get canRecordRecurring => !webDavConfigured || _localCopyInSync;
+
+  /// Set once the user closes the "sync failed" banner - until the next
+  /// failed attempt.
+  bool syncErrorDismissed = false;
+
+  void dismissSyncError() {
+    syncErrorDismissed = true;
+    notifyListeners();
+  }
+
+  void _setSyncFailure(String message) {
+    syncStatus = SyncStatus.error;
+    syncError = message;
+    syncErrorDismissed = false;
+    _localCopyInSync = false;
+    _setSyncMessage(null);
+  }
+
+  /// Both sides now hold the same version.
+  void _setSynced() {
+    syncStatus = SyncStatus.idle;
+    syncError = null;
+    _pendingConflict = null;
+    _localCopyInSync = true;
+  }
+
+  Future<void> _syncChain = Future.value();
+
+  /// One sync operation at a time: opening the database, app resume and
+  /// pause, the dashboard icon and the conflict dialog can all start one.
+  Future<T> _exclusiveSync<T>(Future<T> Function() operation) {
+    final result = _syncChain.then((_) => operation());
+    _syncChain = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
   /// Transient, human-readable confirmation that an automatic (launch or
   /// app-resume) or manual sync actually did something - set only for
   /// pushLocal/pullRemote (a silent noop stays silent, and
@@ -1039,6 +1125,10 @@ class DatabaseProvider extends ChangeNotifier {
     final sync = await _ensureWebDavSync();
     if (sync == null) return;
     await sync.store.setEnabled(value);
+    _pendingConflict = null;
+    _localCopyInSync = false;
+    syncStatus = SyncStatus.idle;
+    syncError = null;
     notifyListeners();
   }
 
@@ -1047,6 +1137,8 @@ class DatabaseProvider extends ChangeNotifier {
     if (sync == null) return;
     await sync.store.saveCredentials(creds);
     sync.invalidateClient();
+    _pendingConflict = null;
+    _localCopyInSync = false;
     syncStatus = SyncStatus.idle;
     syncError = null;
     notifyListeners();
@@ -1058,6 +1150,7 @@ class DatabaseProvider extends ChangeNotifier {
     await sync.store.forgetCredentials();
     sync.invalidateClient();
     _pendingConflict = null;
+    _localCopyInSync = false;
     syncStatus = SyncStatus.idle;
     syncError = null;
     notifyListeners();
@@ -1071,48 +1164,92 @@ class DatabaseProvider extends ChangeNotifier {
 
   /// Reconciles [localBytes] against WebDAV (if configured+enabled) before
   /// they're actually opened - returns the bytes that should be opened:
-  /// either [localBytes] unchanged, or freshly pulled remote bytes (already
-  /// written back into [link] first, so what's on disk and what gets opened
-  /// never diverge). Never throws and never blocks longer than a genuine
-  /// pull requires - a failed check or a detected conflict must never
-  /// delay app startup, see [WebDavSyncService.reconcile]'s own doc comment
-  /// for the full reasoning.
+  /// [localBytes] itself, or the server's version, already saved into [link]
+  /// so what's on disk and what gets opened never diverge. Never blocks
+  /// longer than a genuine pull requires: after a failed check or a detected
+  /// conflict, the phone's own copy is opened and the problem is shown.
   Future<List<int>> _reconcileWebDavBeforeOpen({
     required AndroidFileLink link,
     required List<int> localBytes,
-    required bool allowAutoPush,
   }) async {
     final sync = await _ensureWebDavSync();
     if (sync == null || !sync.isConfiguredAndEnabled) return localBytes;
-    final result = await sync.reconcile(
-      localBytes: localBytes,
-      allowAutoPush: allowAutoPush,
-      localLastModified: await link.lastModified(),
-    );
-    _applyReconcileStatus(result);
-    if (result.action == SyncAction.pullRemote && result.pulledBytes != null) {
+    _localCopyInSync = false;
+    final result = await sync.reconcile(localBytes: localBytes);
+    final pulled = result.pulledBytes;
+    if (pulled != null) {
       try {
-        await link.writeBytes(result.pulledBytes!);
-      } catch (_) {
-        // Couldn't persist the pulled bytes locally - open what was already
-        // on disk instead of opening remote bytes that failed to actually
-        // save, which would look "open" but silently diverge from disk the
-        // moment anything else reads the file again.
+        (await _openReceivedDatabase(link, pulled)).dispose();
+        await link.writeBytes(pulled);
+      } catch (e) {
+        _setSyncFailure('La version du serveur n\'a pas pu être enregistrée '
+            'sur le téléphone : $e');
         return localBytes;
       }
-      return result.pulledBytes!;
+      await sync.confirmPulled(pulled, result.pulledRemoteIdentity);
     }
-    return localBytes;
+    _applyReconcileStatus(result);
+    return pulled ?? localBytes;
+  }
+
+  /// Opens bytes received from the server, checking they really are an MMEX
+  /// database before anything on this phone gets overwritten with them.
+  Future<MmexDatabase> _openReceivedDatabase(
+      AndroidFileLink link, List<int> bytes) async {
+    final db = await MmexDatabase.openFromBytes(bytes, label: link.name);
+    try {
+      db.query('SELECT COUNT(*) FROM CHECKINGACCOUNT_V1');
+    } catch (_) {
+      db.dispose();
+      throw const _SyncAbort('Le fichier reçu du serveur n\'est pas une base '
+          'lisible : celle du téléphone est conservée.');
+    }
+    return db;
+  }
+
+  /// Overwrites this phone's .mmb with [bytes] and reopens it, inside the
+  /// write-back chain so a pending save of the database being replaced can't
+  /// land on top (see [_writeBackAndroid]).
+  Future<void> _replaceLocalDatabase(
+      AndroidFileLink link, List<int> bytes) async {
+    final newDb = await _openReceivedDatabase(link, bytes);
+    Object? failure;
+    await _enqueueWriteBack(() async {
+      try {
+        await link.writeBytes(bytes);
+        _supersededDb = _db;
+        await _swapDatabase(newDb);
+      } catch (e) {
+        failure = e;
+      }
+    });
+    if (failure != null) {
+      if (!identical(_db, newDb)) newDb.dispose();
+      throw failure!;
+    }
+  }
+
+  /// The .mmb exactly as saved on this phone, once any pending edit has been
+  /// written into it - what gets compared and sent (rather than
+  /// db.exportBytes(), the app's private working copy).
+  Future<List<int>> _savedLocalBytes(AndroidFileLink link) async {
+    await _flushPendingWriteBack();
+    if (saveError != null) {
+      throw const _SyncAbort('Synchronisation suspendue : la dernière '
+          'modification n\'a pas pu être enregistrée sur le téléphone.');
+    }
+    return link.readBytes();
   }
 
   void _applyReconcileStatus(ReconcileResult result) {
-    if (result.errorMessage != null) {
-      syncStatus = SyncStatus.error;
-      syncError = result.errorMessage;
-      _setSyncMessage(null);
+    final error = result.errorMessage;
+    if (error != null) {
+      _setSyncFailure(error);
       return;
     }
     syncError = null;
+    _localCopyInSync = result.action != SyncAction.conflict &&
+        result.action != SyncAction.remoteMissing;
     switch (result.action) {
       case SyncAction.noop:
         syncStatus = SyncStatus.idle;
@@ -1137,45 +1274,46 @@ class DatabaseProvider extends ChangeNotifier {
     }
   }
 
-  /// Manual "Synchroniser maintenant" trigger - flushes any pending
-  /// debounced local write-back first (see [_flushPendingWriteBack]), then
-  /// reconciles the *live* database's current bytes (`db.exportBytes()`,
-  /// always fresher than re-reading the SAF file - see
-  /// mmex_database_io.dart) against the WebDAV server. Always allows
-  /// auto-push, unlike [pickDatabaseFile]'s reconciliation - the user
-  /// explicitly asked to sync *this* open, continuously-used database, so
-  /// an apparent local change here can be trusted to mean real new edits.
-  Future<void> syncNow() async {
+  /// Every sync once the database is open: "Synchroniser maintenant", app
+  /// resume and app pause. Sends or fetches only when a single side changed
+  /// since the last sync - otherwise it just reports it.
+  Future<void> syncNow() => _exclusiveSync(_syncOpenDatabase);
+
+  Future<void> _syncOpenDatabase() async {
     final sync = await _ensureWebDavSync();
     final link = _androidFileLink;
-    final db = _db;
-    if (sync == null || link == null || db == null || !sync.isConfiguredAndEnabled) {
+    if (sync == null ||
+        link == null ||
+        _db == null ||
+        !sync.isConfiguredAndEnabled) {
       return;
     }
-    await _flushPendingWriteBack();
     syncStatus = SyncStatus.syncing;
     syncError = null;
     notifyListeners();
-    final result = await sync.reconcile(
-      localBytes: db.exportBytes(),
-      allowAutoPush: true,
-      localLastModified: await link.lastModified(),
-    );
-    if (result.action == SyncAction.pullRemote && result.pulledBytes != null) {
-      try {
-        _backupNow(db);
-        await link.writeBytes(result.pulledBytes!);
-        final newDb =
-            await MmexDatabase.openFromBytes(result.pulledBytes!, label: link.name);
-        await _swapDatabase(newDb);
-      } catch (e) {
-        syncStatus = SyncStatus.error;
-        syncError = e.toString();
-        notifyListeners();
-        return;
+    try {
+      final localBytes = await _savedLocalBytes(link);
+      final result = await sync.reconcile(localBytes: localBytes);
+      final pulled = result.pulledBytes;
+      if (pulled == null) {
+        _applyReconcileStatus(result);
+      } else if (contentHashOf(await _savedLocalBytes(link)) !=
+          contentHashOf(localBytes)) {
+        // Something was entered while the download ran: both sides now hold
+        // changes.
+        _applyReconcileStatus(const ReconcileResult(SyncAction.conflict));
+      } else {
+        await link.writeBackup(
+            localBytes,
+            backupFileName(link.name, tag: 'avant-synchro'),
+            backupRetentionWeeks);
+        await _replaceLocalDatabase(link, pulled);
+        await sync.confirmPulled(pulled, result.pulledRemoteIdentity);
+        _applyReconcileStatus(result);
       }
+    } catch (e) {
+      _setSyncFailure(e.toString());
     }
-    _applyReconcileStatus(result);
     notifyListeners();
   }
 
@@ -1184,85 +1322,94 @@ class DatabaseProvider extends ChangeNotifier {
   /// identical to the local copy despite differing WebDAV identities - a
   /// real, likely first-run scenario after switching away from a different
   /// sync tool) or populates [pendingConflict] for the dialog to show.
-  /// Flushes any pending local write-back first, same reasoning as
-  /// [syncNow]. Never throws - a failure sets [syncError]/[syncStatus] and
-  /// returns null, same as "resolved silently"; callers distinguish the two
-  /// by checking [syncError] afterward.
-  Future<SyncConflictInfo?> prepareConflictResolution() async {
-    final sync = _webDavSync;
-    final db = _db;
-    if (sync == null || db == null) return null;
-    await _flushPendingWriteBack();
-    try {
-      final info = await sync.prepareConflictResolution(localBytes: db.exportBytes());
-      if (info == null) {
-        _pendingConflict = null;
-        syncStatus = SyncStatus.idle;
-        syncError = null;
+  /// Flushes any pending local write-back first. Never throws - a failure
+  /// sets [syncError]/[syncStatus] and returns null, same as "resolved
+  /// silently"; callers distinguish the two by checking [syncError]
+  /// afterward.
+  Future<SyncConflictInfo?> prepareConflictResolution() =>
+      _exclusiveSync<SyncConflictInfo?>(() async {
+        final sync = _webDavSync;
+        final link = _androidFileLink;
+        if (sync == null || link == null) return null;
+        try {
+          final info = await sync.prepareConflictResolution(
+              localBytes: await _savedLocalBytes(link));
+          if (info == null) {
+            _setSynced();
+          } else {
+            _pendingConflict = info;
+          }
+          notifyListeners();
+          return info;
+        } catch (e) {
+          _setSyncFailure(e.toString());
+          notifyListeners();
+          return null;
+        }
+      });
+
+  /// Executes the user's choice from the conflict dialog. The version not
+  /// chosen is saved into the "backup" folder *first* - if that fails,
+  /// nothing at all changes.
+  Future<void> resolveConflict(ConflictChoice choice) =>
+      _exclusiveSync(() async {
+        final sync = _webDavSync;
+        final link = _androidFileLink;
+        final info = _pendingConflict;
+        if (sync == null || link == null || info == null) return;
+        final keepLocal = choice == ConflictChoice.keepLocal;
+        syncStatus = SyncStatus.syncing;
         notifyListeners();
-        return null;
-      }
-      _pendingConflict = info;
-      notifyListeners();
-      return info;
-    } catch (e) {
-      syncStatus = SyncStatus.error;
-      syncError = e.toString();
-      notifyListeners();
-      return null;
-    }
-  }
+        try {
+          final localBytes = await _savedLocalBytes(link);
+          final saved = await link.writeBackup(
+              keepLocal ? info.remoteBytes : localBytes,
+              backupFileName(link.name,
+                  tag: keepLocal ? 'version-serveur' : 'version-telephone'),
+              backupRetentionWeeks);
+          if (!saved) {
+            throw const _SyncAbort('La version non retenue n\'a pas pu être '
+                'sauvegardée : rien n\'a été modifié.');
+          }
+          if (keepLocal) {
+            await sync.keepLocalVersion(localBytes,
+                shownRemote: info.remoteInfo);
+          } else {
+            await _replaceLocalDatabase(link, info.remoteBytes);
+            await sync.confirmPulled(
+                info.remoteBytes, info.remoteInfo?.identity);
+          }
+          _setSynced();
+        } catch (e) {
+          _setSyncFailure(e.toString());
+        }
+        notifyListeners();
+      });
 
-  /// Executes the user's choice from the conflict dialog. The losing
-  /// version is backed up (via the existing AndroidFileLink.writeBackup
-  /// mechanism, same "backup" folder every other automatic snapshot uses)
-  /// *before* being discarded - never a definitive loss even from a wrong
-  /// choice.
-  Future<void> resolveConflict(ConflictChoice choice) async {
-    final sync = _webDavSync;
-    final link = _androidFileLink;
-    final info = _pendingConflict;
-    if (sync == null || link == null || info == null) return;
-    try {
-      final resolution = await sync.resolveConflict(choice: choice, info: info);
-      await link.writeBackup(resolution.losingBytes, backupFileName(link.name),
-          backupRetentionWeeks);
-      if (!resolution.localWon) {
-        await link.writeBytes(resolution.winningBytes);
-        final newDb =
-            await MmexDatabase.openFromBytes(resolution.winningBytes, label: link.name);
-        await _swapDatabase(newDb);
-      }
-      _pendingConflict = null;
-      syncStatus = SyncStatus.idle;
-      syncError = null;
-    } catch (e) {
-      syncStatus = SyncStatus.error;
-      syncError = e.toString();
-    }
-    notifyListeners();
-  }
-
-  /// remoteMissing: the marker says this device synced against a real
-  /// remote file before, but it's gone now (deleted or moved server-side).
-  /// [reupload] true recreates it from the current database; false just
-  /// stops flagging this same state every launch. See
-  /// WebDavSyncService.resolveRemoteMissing for why this is never
-  /// auto-resolved either way.
-  Future<void> resolveWebDavRemoteMissing({required bool reupload}) async {
-    final sync = _webDavSync;
-    final db = _db;
-    if (sync == null || db == null) return;
-    try {
-      await sync.resolveRemoteMissing(localBytes: db.exportBytes(), reupload: reupload);
-      syncStatus = SyncStatus.idle;
-      syncError = null;
-    } catch (e) {
-      syncStatus = SyncStatus.error;
-      syncError = e.toString();
-    }
-    notifyListeners();
-  }
+  /// remoteMissing: there is no file on the server. [reupload] true creates
+  /// it from this phone's copy. false changes nothing at all: the next sync
+  /// reports it again, and nothing is ever sent without that "yes".
+  Future<void> resolveWebDavRemoteMissing({required bool reupload}) =>
+      _exclusiveSync(() async {
+        final sync = _webDavSync;
+        final link = _androidFileLink;
+        if (sync == null || link == null) return;
+        if (!reupload) {
+          syncStatus = SyncStatus.idle;
+          syncError = null;
+          notifyListeners();
+          return;
+        }
+        syncStatus = SyncStatus.syncing;
+        notifyListeners();
+        try {
+          await sync.createRemoteFile(await _savedLocalBytes(link));
+          _setSynced();
+        } catch (e) {
+          _setSyncFailure(e.toString());
+        }
+        notifyListeners();
+      });
 
   @override
   void dispose() {

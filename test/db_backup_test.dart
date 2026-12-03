@@ -23,6 +23,13 @@ void main() {
       final name = backupFileName(r'C:\Comptes\Mes_Comptes.mmb');
       expect(name, startsWith('Mes_Comptes_'));
     });
+
+    test('a tagged copy says why it exists and still ages out like any other',
+        () {
+      final name = backupFileName('MesComptes.mmb', tag: 'avant-synchro');
+      expect(name, startsWith('MesComptes_avant-synchro_'));
+      expect(backupTimestamp(name), isNotNull);
+    });
   });
 
   group('backupTimestamp', () {

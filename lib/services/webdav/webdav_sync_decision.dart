@@ -24,9 +24,10 @@ enum SyncAction {
   /// resolving this always requires asking the user.
   conflict,
 
-  /// A remote file was synced successfully before, but is gone now (a 404
-  /// where one previously existed) - never silently recreate it, since a
-  /// server-side deletion could easily be intentional.
+  /// There is no file on the server (404) - never created on the app's own
+  /// initiative: a server-side deletion may be intentional or temporary
+  /// (another sync tool replacing the file), and before any first sync it
+  /// may simply be a mistyped path.
   remoteMissing,
 }
 
@@ -51,14 +52,10 @@ SyncAction decideSyncAction({
   required String? remoteIdentity,
   required String? lastSyncedRemoteIdentity,
 }) {
+  if (remoteIdentity == null) return SyncAction.remoteMissing;
+
   final localChanged =
       lastSyncedContentHash == null || localContentHash != lastSyncedContentHash;
-
-  if (remoteIdentity == null) {
-    return lastSyncedRemoteIdentity == null
-        ? SyncAction.pushLocal
-        : SyncAction.remoteMissing;
-  }
   final remoteChanged =
       lastSyncedRemoteIdentity == null || remoteIdentity != lastSyncedRemoteIdentity;
 

@@ -1,5 +1,3 @@
-import 'dart:io' show HttpDate;
-
 import 'package:http/http.dart' as http;
 
 import 'webdav_client.dart';
@@ -15,10 +13,20 @@ import 'webdav_sync_store.dart';
 /// real "nothing to do" verdict.
 class ReconcileResult {
   final SyncAction action;
+
+  /// Set for [SyncAction.pullRemote]: the server's version, which the caller
+  /// still has to save on this device and then acknowledge through
+  /// [WebDavSyncService.confirmPulled] with [pulledRemoteIdentity].
   final List<int>? pulledBytes;
+  final String? pulledRemoteIdentity;
   final String? errorMessage;
 
-  const ReconcileResult(this.action, {this.pulledBytes, this.errorMessage});
+  const ReconcileResult(
+    this.action, {
+    this.pulledBytes,
+    this.pulledRemoteIdentity,
+    this.errorMessage,
+  });
 }
 
 /// Both full byte buffers behind a detected conflict, so resolving it never
@@ -37,27 +45,23 @@ class SyncConflictInfo {
 
 enum ConflictChoice { keepLocal, keepRemote }
 
-/// Which bytes won and which lost after a conflict is resolved -
-/// DatabaseProvider (via AndroidFileLink, which this service never touches)
-/// owns actually writing the winner locally and backing up the loser.
-class ConflictResolution {
-  final List<int> winningBytes;
-  final List<int> losingBytes;
-  final bool localWon;
-
-  const ConflictResolution({
-    required this.winningBytes,
-    required this.losingBytes,
-    required this.localWon,
-  });
-}
-
 /// Orchestrates WebDAV two-way sync for the Android .mmb - owns the HTTP
 /// client and the credential/marker store, and knows how to carry out a
 /// [SyncAction], but never touches MmexDatabase/AndroidFileLink directly,
 /// never calls notifyListeners(), never shows UI. DatabaseProvider is the
 /// sole caller, and owns turning these results into actual local file
 /// writes, a database reload, and UI state.
+///
+/// Two rules, both learnt from a real loss of data (2026-12-01, a phone copy
+/// six weeks out of date sent over the good server file, twice):
+///
+/// 1. When both sides differ, only the user chooses. No file date, size or
+///    other guess ever decides (a "most recently modified wins" shortcut
+///    existed from 2026-08-08 until then: a file's date says when it was last
+///    written, not how current its content is).
+/// 2. The server is only ever written over the exact version this device
+///    last saw (If-Match), and the marker only ever records content that
+///    really is saved on this device.
 class WebDavSyncService {
   final WebDavSyncStore store;
 
@@ -109,89 +113,51 @@ class WebDavSyncService {
   Future<WebDavTestResult> testConnection(WebDavCredentials creds) =>
       _buildClient(creds).testConnection();
 
-  /// Pre-open reconciliation (see DatabaseProvider.restoreLastDatabase/
-  /// pickDatabaseFile) and the manual "Synchroniser maintenant" trigger -
-  /// same decision, different [allowAutoPush]. Only ever issues a HEAD
-  /// request to decide - a genuine pull still downloads the full file (the
-  /// whole point), but a detected conflict this can't auto-resolve (see
-  /// below) is left unresolved rather than downloaded speculatively, since
-  /// this runs on every single launch and spending mobile data on a
-  /// multi-MB download the user may not act on for hours isn't worth it.
-  /// See [prepareConflictResolution] for the deferred download that case
-  /// still needs.
+  /// Pre-open reconciliation (see DatabaseProvider) and every later sync
+  /// (app resume/pause, "Synchroniser maintenant"). Pushes on its own only
+  /// when the server still holds exactly what this device last synced; hands
+  /// back the server's bytes when only the server changed. Anything else is
+  /// returned for the user to decide.
   ///
-  /// [allowAutoPush] false degrades a would-be [SyncAction.pushLocal] down
-  /// to [SyncAction.conflict] - used for pickDatabaseFile(), where the
-  /// local bytes might be an unrelated freshly-picked file with no real
-  /// relationship to the stored marker, so an apparent "push" verdict can't
-  /// be trusted to mean "this device has new edits worth keeping" the way
-  /// it can for restoreLastDatabase()'s continuously-used file. For the
-  /// same reason, a genuine conflict is never auto-resolved by timestamp
-  /// when [allowAutoPush] is false, even if [localLastModified] is given -
-  /// only a manual choice is trustworthy there.
-  ///
-  /// [localLastModified] enables automatic "most recently modified wins"
-  /// conflict resolution (2026-08-08 user request: manually resolving a
-  /// conflict on every single app open, when in practice only one device
-  /// had actually been used, was reported as too disruptive) - compared
-  /// against the remote's own HTTP `Last-Modified` header. Left null (or
-  /// unparseable against the remote header), a conflict still falls back to
-  /// [SyncAction.conflict] exactly as before, so callers that can't supply
-  /// a reliable local timestamp keep the old, safe, manual-choice behavior.
-  /// Deliberately just wall-clock comparison, not any kind of merge - the
-  /// user explicitly accepted that this assumes both devices' clocks
-  /// roughly agree, in exchange for not choosing manually every time.
-  Future<ReconcileResult> reconcile({
-    required List<int> localBytes,
-    required bool allowAutoPush,
-    DateTime? localLastModified,
-  }) async {
+  /// Only ever issues a HEAD request to decide - a genuine pull still
+  /// downloads the full file (the whole point), but a detected conflict is
+  /// left unresolved rather than downloaded speculatively, since this runs on
+  /// every single launch and spending mobile data on a multi-MB download the
+  /// user may not act on for hours isn't worth it. See
+  /// [prepareConflictResolution] for the deferred download that case still
+  /// needs.
+  Future<ReconcileResult> reconcile({required List<int> localBytes}) async {
     if (!isConfiguredAndEnabled) return const ReconcileResult(SyncAction.noop);
     try {
-      final creds = store.credentials;
-      final client = _clientFor(creds);
+      final client = _clientFor(store.credentials);
       final marker = store.marker;
       final remoteInfo = await client.headFileInfo();
-      var action = decideSyncAction(
+      final action = decideSyncAction(
         localContentHash: contentHashOf(localBytes),
         lastSyncedContentHash: marker.lastSyncedContentHash,
         remoteIdentity: remoteInfo?.identity,
         lastSyncedRemoteIdentity: marker.lastSyncedRemoteIdentity,
       );
-      if (!allowAutoPush && action == SyncAction.pushLocal) {
-        action = SyncAction.conflict;
-      }
-      if (action == SyncAction.conflict && allowAutoPush) {
-        final byTimestamp = _resolveConflictByTimestamp(
-          localLastModified: localLastModified,
-          remoteLastModifiedRaw: remoteInfo?.lastModifiedRaw,
-        );
-        if (byTimestamp != null) action = byTimestamp;
-      }
       switch (action) {
         case SyncAction.noop:
-          return const ReconcileResult(SyncAction.noop);
+        case SyncAction.conflict:
+        case SyncAction.remoteMissing:
+          return ReconcileResult(action);
         case SyncAction.pushLocal:
-          await client.uploadBytes(localBytes);
-          final newRemoteInfo = await client.headFileInfo();
-          await store.saveMarker(
-            contentHash: contentHashOf(localBytes),
-            remoteIdentity: newRemoteInfo?.identity,
-            syncedAt: DateTime.now(),
-          );
+          try {
+            await _uploadAndRemember(client, localBytes, replacing: remoteInfo);
+          } on WebDavPreconditionFailedException {
+            // Changed on the server since the HEAD just above.
+            return const ReconcileResult(SyncAction.conflict);
+          }
           return const ReconcileResult(SyncAction.pushLocal);
         case SyncAction.pullRemote:
           final bytes = await client.downloadBytes();
-          await store.saveMarker(
-            contentHash: contentHashOf(bytes),
-            remoteIdentity: remoteInfo?.identity,
-            syncedAt: DateTime.now(),
+          return ReconcileResult(
+            SyncAction.pullRemote,
+            pulledBytes: bytes,
+            pulledRemoteIdentity: remoteInfo?.identity,
           );
-          return ReconcileResult(SyncAction.pullRemote, pulledBytes: bytes);
-        case SyncAction.conflict:
-          return const ReconcileResult(SyncAction.conflict);
-        case SyncAction.remoteMissing:
-          return const ReconcileResult(SyncAction.remoteMissing);
       }
     } on WebDavException catch (e) {
       return ReconcileResult(SyncAction.noop, errorMessage: e.message);
@@ -200,26 +166,29 @@ class WebDavSyncService {
     }
   }
 
-  /// [SyncAction.pushLocal] if [localLastModified] is strictly newer than
-  /// the remote's `Last-Modified` header, [SyncAction.pullRemote] otherwise
-  /// (including an exact tie - arbitrary, but a genuine tie down to the
-  /// second is vanishingly unlikely for a real edit) - null (meaning "can't
-  /// decide, keep it a manual conflict") if either timestamp is missing or
-  /// the remote header doesn't parse as a valid HTTP date.
-  SyncAction? _resolveConflictByTimestamp({
-    required DateTime? localLastModified,
-    required String? remoteLastModifiedRaw,
-  }) {
-    if (localLastModified == null || remoteLastModifiedRaw == null) return null;
-    final DateTime remoteLastModified;
-    try {
-      remoteLastModified = HttpDate.parse(remoteLastModifiedRaw);
-    } catch (_) {
-      return null;
-    }
-    return localLastModified.isAfter(remoteLastModified)
-        ? SyncAction.pushLocal
-        : SyncAction.pullRemote;
+  /// Second half of a pull: call only once [bytes] are really saved on this
+  /// device. Recording them any earlier would, if that save then failed, make
+  /// the older local copy look like a newer local edit and send it over the
+  /// server's version.
+  Future<void> confirmPulled(List<int> bytes, String? remoteIdentity) =>
+      store.saveMarker(
+        contentHash: contentHashOf(bytes),
+        remoteIdentity: remoteIdentity,
+        syncedAt: DateTime.now(),
+      );
+
+  Future<void> _uploadAndRemember(
+    WebDavClient client,
+    List<int> bytes, {
+    required WebDavFileInfo? replacing,
+  }) async {
+    final uploadedEtag =
+        await client.uploadBytes(bytes, expectedRemote: replacing);
+    await store.saveMarker(
+      contentHash: contentHashOf(bytes),
+      remoteIdentity: uploadedEtag ?? (await client.headFileInfo())?.identity,
+      syncedAt: DateTime.now(),
+    );
   }
 
   /// Called only when the user actually opens the conflict dialog (never
@@ -256,62 +225,26 @@ class WebDavSyncService {
     );
   }
 
-  /// Executes the user's choice from the conflict dialog and always updates
-  /// the marker. Throws [WebDavException] on failure (only reachable on the
-  /// keepLocal path, which uploads) - not caught here, same reasoning as
-  /// [prepareConflictResolution].
-  Future<ConflictResolution> resolveConflict({
-    required ConflictChoice choice,
-    required SyncConflictInfo info,
-  }) async {
-    final client = _clientFor(store.credentials);
-    if (choice == ConflictChoice.keepLocal) {
-      await client.uploadBytes(info.localBytes);
-      final newRemoteInfo = await client.headFileInfo();
-      await store.saveMarker(
-        contentHash: contentHashOf(info.localBytes),
-        remoteIdentity: newRemoteInfo?.identity,
-        syncedAt: DateTime.now(),
+  /// The "Garder ce téléphone" choice: uploads over exactly the server
+  /// version the user was shown ([shownRemote]), and throws
+  /// [WebDavPreconditionFailedException] if it has changed since. The other
+  /// choice needs nothing from the server - the caller saves
+  /// [SyncConflictInfo.remoteBytes] locally, then calls [confirmPulled].
+  Future<void> keepLocalVersion(
+    List<int> localBytes, {
+    required WebDavFileInfo? shownRemote,
+  }) =>
+      _uploadAndRemember(
+        _clientFor(store.credentials),
+        localBytes,
+        replacing: shownRemote,
       );
-      return ConflictResolution(
-        winningBytes: info.localBytes,
-        losingBytes: info.remoteBytes,
-        localWon: true,
-      );
-    }
-    await store.saveMarker(
-      contentHash: contentHashOf(info.remoteBytes),
-      remoteIdentity: info.remoteInfo?.identity,
-      syncedAt: DateTime.now(),
-    );
-    return ConflictResolution(
-      winningBytes: info.remoteBytes,
-      losingBytes: info.localBytes,
-      localWon: false,
-    );
-  }
 
-  /// remoteMissing: the marker says this device synced against a real
-  /// remote file before, but it's gone now (deleted or moved server-side).
-  /// Never auto-resolved - a server-side deletion could easily be
-  /// intentional. [reupload] true recreates it from the phone's current
-  /// state; false just stops flagging this same state every launch
-  /// (clears the marker rather than guessing either way).
-  Future<void> resolveRemoteMissing({
-    required List<int> localBytes,
-    required bool reupload,
-  }) async {
-    if (!reupload) {
-      await store.clearMarker();
-      return;
-    }
-    final client = _clientFor(store.credentials);
-    await client.uploadBytes(localBytes);
-    final newRemoteInfo = await client.headFileInfo();
-    await store.saveMarker(
-      contentHash: contentHashOf(localBytes),
-      remoteIdentity: newRemoteInfo?.identity,
-      syncedAt: DateTime.now(),
-    );
-  }
+  /// The user agreed to (re)create a file the server doesn't have. Refused
+  /// ([WebDavPreconditionFailedException]) if one has appeared meanwhile.
+  Future<void> createRemoteFile(List<int> localBytes) => _uploadAndRemember(
+        _clientFor(store.credentials),
+        localBytes,
+        replacing: null,
+      );
 }
