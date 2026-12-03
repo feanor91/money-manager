@@ -28,6 +28,15 @@ courses, pas des engagements.
 
 ## Priorité basse
 
+- **Flutter figé à 3.44.8 sur GitHub** (workflows `release.yml` et
+  `branch-build.yml`, 2026-12-03) - la dernière version stable (3.50)
+  déclare `package:flutter/material.dart` obsolète (à remplacer par
+  `package:material_ui/material_ui.dart`), ce que `flutter analyze` signale
+  sur une quarantaine de fichiers et qui fait échouer toute la chaîne de
+  publication. Épinglé sur la version utilisée en local (celle avec laquelle
+  tout est vérifié) en attendant une vraie migration des écrans. À faire
+  avant de monter la version de Flutter, en local comme sur GitHub.
+
 - **Localisation multilingue.** Toute l'interface est actuellement en
   français en dur dans le code (pas de fichiers `.arb`/`intl_*`).
   `flutter_localizations` a bien été ajouté depuis, mais uniquement pour
