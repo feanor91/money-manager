@@ -3,6 +3,11 @@
 Toutes les modifications notables de ce projet sont consignées ici.
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/).
 
+## [1.0.125] - 2026-12-03
+
+- ci: fige Flutter à la version 3.44.8 pour que la publication ne soit plus bloquée
+- fix(synchro): l'appli demande quelle version garder au lieu de trancher à la date, et n'écrase plus le serveur
+
 ## [1.0.124] - 2026-10-22
 
 - feat(dashboard): un double-clic sur une carte de compte ouvre ses transactions
